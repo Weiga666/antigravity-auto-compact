@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows;
@@ -76,6 +77,100 @@ namespace AntigravityAutoCompact
 
         [DllImport("user32.dll")]
         public static extern bool IsIconic(IntPtr hWnd);
+
+        public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RECT { public int Left, Top, Right, Bottom; }
+
+        [DllImport("user32.dll")]
+        public static extern bool EnumChildWindows(IntPtr hWndParent, EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+        [DllImport("user32.dll")]
+        public static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+        [DllImport("user32.dll")]
+        public static extern bool ScreenToClient(IntPtr hWnd, ref POINT lpPoint);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+
+        private const uint WM_KEYDOWN = 0x0100;
+        private const uint WM_KEYUP = 0x0101;
+        private const uint WM_CHAR = 0x0102;
+        private const uint WM_LBUTTONDOWN = 0x0201;
+        private const uint WM_LBUTTONUP = 0x0202;
+
+        public static List<IntPtr> FindRenderWidgetHosts(IntPtr parent, int screenX, int screenY)
+        {
+            var matched = new List<IntPtr>();
+            var fallback = new List<IntPtr>();
+            try
+            {
+                EnumChildWindows(parent, (h, l) =>
+                {
+                    if (!IsWindowVisible(h)) return true;
+                    var sb = new StringBuilder(128);
+                    GetClassName(h, sb, sb.Capacity);
+                    if (sb.ToString().IndexOf("RenderWidgetHost", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        RECT r;
+                        if (GetWindowRect(h, out r) && screenX >= r.Left && screenX <= r.Right && screenY >= r.Top && screenY <= r.Bottom)
+                            matched.Add(h);
+                        else
+                            fallback.Add(h);
+                    }
+                    return true;
+                }, IntPtr.Zero);
+            }
+            catch { }
+            // Reverse so the deepest/topmost matching RenderWidgetHost is tried first
+            matched.Reverse();
+            fallback.Reverse();
+            var result = new List<IntPtr>(matched);
+            result.AddRange(fallback);
+            if (parent != IntPtr.Zero && !result.Contains(parent))
+                result.Add(parent);
+            return result;
+        }
+
+        public static void PostClickAt(IntPtr targetHwnd, int screenX, int screenY)
+        {
+            if (targetHwnd == IntPtr.Zero) return;
+            POINT pt = new POINT { X = screenX, Y = screenY };
+            ScreenToClient(targetHwnd, ref pt);
+            IntPtr lParam = (IntPtr)(((pt.Y & 0xFFFF) << 16) | (pt.X & 0xFFFF));
+            PostMessage(targetHwnd, WM_LBUTTONDOWN, (IntPtr)1, lParam);
+            Thread.Sleep(20);
+            PostMessage(targetHwnd, WM_LBUTTONUP, IntPtr.Zero, lParam);
+        }
+
+        public static void PostTypeUnicode(IntPtr targetHwnd, string text, int delayMs)
+        {
+            if (targetHwnd == IntPtr.Zero || string.IsNullOrEmpty(text)) return;
+            int step = delayMs > 0 ? delayMs : 6;
+            foreach (char c in text)
+            {
+                PostMessage(targetHwnd, WM_CHAR, (IntPtr)c, (IntPtr)1);
+                Thread.Sleep(step);
+            }
+        }
+
+        public static void PostKey(IntPtr targetHwnd, ushort vk, ushort scan)
+        {
+            if (targetHwnd == IntPtr.Zero) return;
+            uint downLp = ((uint)scan << 16) | 1u;
+            uint upLp = ((uint)scan << 16) | 1u | 0xC0000000u;
+            PostMessage(targetHwnd, WM_KEYDOWN, (IntPtr)vk, (IntPtr)unchecked((int)downLp));
+            Thread.Sleep(20);
+            PostMessage(targetHwnd, WM_KEYUP, (IntPtr)vk, (IntPtr)unchecked((int)upLp));
+        }
 
         public static bool ForceForeground(IntPtr target)
         {
@@ -821,7 +916,7 @@ namespace AntigravityAutoCompact
             catch { return null; }
         }
 
-        private static bool TryClickInputSendButton(AutomationElement root, AutomationElement inputEl, Rect inputRect, out string clickedName)
+        private static bool TryClickInputSendButton(AutomationElement root, AutomationElement inputEl, Rect inputRect, bool bgMode, IntPtr bgHwnd, out string clickedName)
         {
             clickedName = "";
             AutomationElement best = null;
@@ -865,9 +960,9 @@ namespace AntigravityAutoCompact
             catch { }
             if (best == null) return false;
             clickedName = bestName.Replace("|", "/");
-            Native.ClickAt((int)(bestRect.X + bestRect.Width / 2.0), (int)(bestRect.Y + bestRect.Height / 2.0));
-            Thread.Sleep(160);
-            if (IsInputNonEmpty(inputEl))
+            int cx = (int)(bestRect.X + bestRect.Width / 2.0);
+            int cy = (int)(bestRect.Y + bestRect.Height / 2.0);
+            if (bgMode)
             {
                 try
                 {
@@ -876,6 +971,27 @@ namespace AntigravityAutoCompact
                         ((InvokePattern)ip).Invoke();
                 }
                 catch { }
+                Thread.Sleep(180);
+                if (IsInputNonEmpty(inputEl))
+                {
+                    Native.PostClickAt(bgHwnd, cx, cy);
+                    Thread.Sleep(160);
+                }
+            }
+            else
+            {
+                Native.ClickAt(cx, cy);
+                Thread.Sleep(160);
+                if (IsInputNonEmpty(inputEl))
+                {
+                    try
+                    {
+                        object ip;
+                        if (best.TryGetCurrentPattern(InvokePattern.Pattern, out ip))
+                            ((InvokePattern)ip).Invoke();
+                    }
+                    catch { }
+                }
             }
             return true;
         }
@@ -920,7 +1036,7 @@ namespace AntigravityAutoCompact
             return FindForceSendButton(root, inputEl, inputRect, out dummy, out dummyLabel) != null;
         }
 
-        private static bool TryClickForceSendOnce(AutomationElement root, AutomationElement inputEl, Rect inputRect, out string clickedLabel)
+        private static bool TryClickForceSendOnce(AutomationElement root, AutomationElement inputEl, Rect inputRect, bool bgMode, IntPtr bgHwnd, out string clickedLabel)
         {
             clickedLabel = "";
             Rect r1;
@@ -929,30 +1045,66 @@ namespace AntigravityAutoCompact
             if (b1 == null) return false;
             clickedLabel = l1;
 
+            if (bgMode)
+            {
+                try
+                {
+                    object ip1;
+                    if (b1.TryGetCurrentPattern(InvokePattern.Pattern, out ip1))
+                        ((InvokePattern)ip1).Invoke();
+                }
+                catch { }
+                Thread.Sleep(250);
+
+                Rect r2;
+                string l2;
+                AutomationElement b2 = FindForceSendButton(root, inputEl, inputRect, out r2, out l2);
+                if (b2 == null) return true;
+
+                Native.PostClickAt(bgHwnd, (int)(r2.X + r2.Width / 2.0), (int)(r2.Y + r2.Height / 2.0));
+                Thread.Sleep(220);
+
+                Rect r3;
+                string l3;
+                AutomationElement b3 = FindForceSendButton(root, inputEl, inputRect, out r3, out l3);
+                if (b3 != null)
+                {
+                    try
+                    {
+                        object ip3;
+                        if (b3.TryGetCurrentPattern(InvokePattern.Pattern, out ip3))
+                            ((InvokePattern)ip3).Invoke();
+                    }
+                    catch { }
+                    Thread.Sleep(150);
+                }
+                return true;
+            }
+
             // 1st click: real mouse click (Chromium/React occasionally ignores UIA InvokePattern on queued-bar buttons)
             Native.ClickAt((int)(r1.X + r1.Width / 2.0), (int)(r1.Y + r1.Height / 2.0));
             Thread.Sleep(250);
 
             // Re-query fresh coordinates in case the queued bar was still animating or 1st click was dropped
-            Rect r2;
-            string l2;
-            AutomationElement b2 = FindForceSendButton(root, inputEl, inputRect, out r2, out l2);
-            if (b2 == null) return true;
+            Rect r2f;
+            string l2f;
+            AutomationElement b2f = FindForceSendButton(root, inputEl, inputRect, out r2f, out l2f);
+            if (b2f == null) return true;
 
             // 2nd click at freshly read settled coordinates
-            Native.ClickAt((int)(r2.X + r2.Width / 2.0), (int)(r2.Y + r2.Height / 2.0));
+            Native.ClickAt((int)(r2f.X + r2f.Width / 2.0), (int)(r2f.Y + r2f.Height / 2.0));
             Thread.Sleep(220);
 
             // Final fallback: UIA InvokePattern if button still remains
-            Rect r3;
-            string l3;
-            AutomationElement b3 = FindForceSendButton(root, inputEl, inputRect, out r3, out l3);
-            if (b3 != null)
+            Rect r3f;
+            string l3f;
+            AutomationElement b3f = FindForceSendButton(root, inputEl, inputRect, out r3f, out l3f);
+            if (b3f != null)
             {
                 try
                 {
                     object ip;
-                    if (b3.TryGetCurrentPattern(InvokePattern.Pattern, out ip))
+                    if (b3f.TryGetCurrentPattern(InvokePattern.Pattern, out ip))
                         ((InvokePattern)ip).Invoke();
                 }
                 catch { }
@@ -1053,30 +1205,18 @@ namespace AntigravityAutoCompact
                 Thread.Sleep(60);
             }
             IntPtr curFg = Native.GetForegroundWindow();
-            if (curFg != hwnd)
-            {
-                if (restoreView)
-                {
-                    if (switched && !string.IsNullOrEmpty(origCid))
-                    {
-                        Native.ForceForeground(hwnd);
-                        Thread.Sleep(50);
-                        SwitchToConversation(root, origCid, null, 750);
-                    }
-                    if (wasMinimized) Native.ShowWindow(hwnd, 6);
-                    Native.SetCursorPos(prevPt.X, prevPt.Y);
-                    if (prevHwnd != IntPtr.Zero && prevHwnd != hwnd)
-                        Native.ForceForeground(prevHwnd);
-                }
-                return "WARN:UNVERIFIED_NOFOCUS|fg=" + (curFg == IntPtr.Zero ? "0" : "other") + "|ms=" + totalSw.ElapsedMilliseconds;
-            }
+            bool bgMode = (curFg != hwnd);
+            IntPtr bgHwnd = IntPtr.Zero;
 
             string oldClip = null;
-            try
+            if (!bgMode)
             {
-                if (Clipboard.ContainsText()) oldClip = Clipboard.GetText();
+                try
+                {
+                    if (Clipboard.ContainsText()) oldClip = Clipboard.GetText();
+                }
+                catch { }
             }
-            catch { }
 
             string slashCmd = (text ?? "/compact").Trim();
             string suffixText = "";
@@ -1087,38 +1227,84 @@ namespace AntigravityAutoCompact
                 suffixText = sm.Groups[2].Value;
             }
 
-            SendKeys.SendWait("^a");
-            Thread.Sleep(25);
-            SendKeys.SendWait("{BACKSPACE}");
-            Thread.Sleep(30);
-            Native.TypeUnicode(slashCmd, charDelayMs);
-            Thread.Sleep(slashWaitMs);
-            bool sawTyped = IsInputNonEmpty(inputEl);
-            if (!sawTyped)
+            bool sawTyped = false;
+            if (bgMode)
             {
-                // Retry focus + typing once if the first batch was dropped
-                Native.ForceForeground(hwnd);
-                Thread.Sleep(50);
-                try { inputEl.SetFocus(); } catch { }
-                Native.ClickAt(clickX, clickY);
-                Thread.Sleep(50);
+                // Zero-focus background fallback (works even when RDP is minimized/idle and fg==0):
+                // post click + WM_CHAR + Enter directly to Electron's Chrome_RenderWidgetHostHWND.
+                var rwhList = Native.FindRenderWidgetHosts(hwnd, clickX, clickY);
+                foreach (IntPtr candHwnd in rwhList)
+                {
+                    try { inputEl.SetFocus(); } catch { }
+                    Thread.Sleep(50);
+                    Native.PostClickAt(candHwnd, clickX, clickY);
+                    Thread.Sleep(70);
+                    Native.PostTypeUnicode(candHwnd, slashCmd, 8);
+                    Thread.Sleep(slashWaitMs);
+                    if (IsInputNonEmpty(inputEl))
+                    {
+                        bgHwnd = candHwnd;
+                        sawTyped = true;
+                        break;
+                    }
+                }
+                if (!sawTyped)
+                {
+                    if (restoreView)
+                    {
+                        if (switched && !string.IsNullOrEmpty(origCid))
+                            SwitchToConversation(root, origCid, null, 750);
+                        if (wasMinimized) Native.ShowWindow(hwnd, 6);
+                        Native.SetCursorPos(prevPt.X, prevPt.Y);
+                        if (prevHwnd != IntPtr.Zero && prevHwnd != hwnd)
+                            Native.ForceForeground(prevHwnd);
+                    }
+                    return "WARN:UNVERIFIED_NOFOCUS|fg=" + (curFg == IntPtr.Zero ? "0" : "other") + "|bg=fail|ms=" + totalSw.ElapsedMilliseconds;
+                }
+                Native.PostKey(bgHwnd, 0x0D, 0x1C); // VK_RETURN to select slash command
+                Thread.Sleep(enterWaitMs);
+
+                if (suffixText.Length > 0)
+                {
+                    Native.PostTypeUnicode(bgHwnd, suffixText, 4);
+                    Thread.Sleep(140);
+                }
+            }
+            else
+            {
+                SendKeys.SendWait("^a");
+                Thread.Sleep(25);
+                SendKeys.SendWait("{BACKSPACE}");
+                Thread.Sleep(30);
                 Native.TypeUnicode(slashCmd, charDelayMs);
                 Thread.Sleep(slashWaitMs);
                 sawTyped = IsInputNonEmpty(inputEl);
-            }
-            SendKeys.SendWait("{ENTER}");
-            Thread.Sleep(enterWaitMs);
+                if (!sawTyped)
+                {
+                    // Retry focus + typing once if the first batch was dropped
+                    Native.ForceForeground(hwnd);
+                    Thread.Sleep(50);
+                    try { inputEl.SetFocus(); } catch { }
+                    Native.ClickAt(clickX, clickY);
+                    Thread.Sleep(50);
+                    Native.TypeUnicode(slashCmd, charDelayMs);
+                    Thread.Sleep(slashWaitMs);
+                    sawTyped = IsInputNonEmpty(inputEl);
+                }
+                SendKeys.SendWait("{ENTER}");
+                Thread.Sleep(enterWaitMs);
 
-            if (suffixText.Length > 0)
-            {
-                try { Clipboard.SetText(suffixText); } catch { }
-                Thread.Sleep(45);
-                SendKeys.SendWait("^v");
-                Thread.Sleep(140);
+                if (suffixText.Length > 0)
+                {
+                    try { Clipboard.SetText(suffixText); } catch { }
+                    Thread.Sleep(45);
+                    SendKeys.SendWait("^v");
+                    Thread.Sleep(140);
+                }
             }
 
             // Submit via the chat input's own Send/Queue button so Enter never turns into a literal newline;
-            // fall back to SendKeys Enter only if the button cannot be found.
+            // fall back to Enter only if the button cannot be found.
             try
             {
                 Rect freshIr0 = inputEl.Current.BoundingRectangle;
@@ -1128,15 +1314,16 @@ namespace AntigravityAutoCompact
 
             string submitMode = "none";
             string clickedSendName;
-            if (TryClickInputSendButton(root, inputEl, ir, out clickedSendName))
+            if (TryClickInputSendButton(root, inputEl, ir, bgMode, bgHwnd, out clickedSendName))
             {
                 submitMode = "btn(" + clickedSendName + ")";
                 Thread.Sleep(enterWaitMs);
             }
             else if (suffixText.Length > 0 || slashCmd.StartsWith("/"))
             {
-                submitMode = "enter";
-                SendKeys.SendWait("{ENTER}");
+                submitMode = bgMode ? "bg_enter" : "enter";
+                if (bgMode) Native.PostKey(bgHwnd, 0x0D, 0x1C);
+                else SendKeys.SendWait("{ENTER}");
                 Thread.Sleep(enterWaitMs);
             }
 
@@ -1151,7 +1338,7 @@ namespace AntigravityAutoCompact
                 }
                 catch { }
                 string retryBtn;
-                if (TryClickInputSendButton(root, inputEl, ir, out retryBtn))
+                if (TryClickInputSendButton(root, inputEl, ir, bgMode, bgHwnd, out retryBtn))
                 {
                     submitMode += "+btn(" + retryBtn + ")";
                     Thread.Sleep(200);
@@ -1161,18 +1348,22 @@ namespace AntigravityAutoCompact
                     string rem = GetInputTextSafe(inputEl);
                     if (rem.IndexOf('\n') < 0 && rem.IndexOf('\r') < 0)
                     {
-                        submitMode += "+enter";
-                        SendKeys.SendWait("{ENTER}");
+                        submitMode += bgMode ? "+bg_enter" : "+enter";
+                        if (bgMode) Native.PostKey(bgHwnd, 0x0D, 0x1C);
+                        else SendKeys.SendWait("{ENTER}");
                         Thread.Sleep(200);
                     }
                 }
             }
 
-            try
+            if (!bgMode)
             {
-                if (oldClip != null) Clipboard.SetText(oldClip);
+                try
+                {
+                    if (oldClip != null) Clipboard.SetText(oldClip);
+                }
+                catch { }
             }
-            catch { }
 
             // Closed-loop UI check: click queued force-send if it appears, then verify UI cleared
             bool forceClicked = false;
@@ -1190,7 +1381,7 @@ namespace AntigravityAutoCompact
                 while (pollSw.ElapsedMilliseconds < forcePollMs)
                 {
                     string lbl;
-                    if (TryClickForceSendOnce(root, inputEl, ir, out lbl))
+                    if (TryClickForceSendOnce(root, inputEl, ir, bgMode, bgHwnd, out lbl))
                     {
                         forceClicked = true;
                         forceLabel = lbl;
@@ -1204,7 +1395,7 @@ namespace AntigravityAutoCompact
                 if (!forceClicked && HasQueuedBanner(root, ir))
                 {
                     string lbl;
-                    if (TryClickForceSendOnce(root, inputEl, ir, out lbl))
+                    if (TryClickForceSendOnce(root, inputEl, ir, bgMode, bgHwnd, out lbl))
                     {
                         forceClicked = true;
                         forceLabel = lbl;
@@ -1225,6 +1416,7 @@ namespace AntigravityAutoCompact
                 resultTag = forceClicked ? "WARN:UNVERIFIED_FORCE" : (queueBannerThere ? "WARN:UNVERIFIED_QUEUE" : "WARN:UNVERIFIED");
                 if (!string.IsNullOrEmpty(forceLabel))
                     resultTag += "(" + forceLabel + ")";
+                if (bgMode) resultTag += "|bg=1";
                 if (inputStillHasText)
                 {
                     string safeIn = remainInputText.Replace("\r", "\\r").Replace("\n", "\\n").Replace("|", "/").Trim();
@@ -1256,12 +1448,14 @@ namespace AntigravityAutoCompact
                 if (transcriptVerified)
                 {
                     resultTag = forceClicked ? ("OK:FORCE_SENT" + (!string.IsNullOrEmpty(forceLabel) ? "(" + forceLabel + ")" : "")) : "OK:SENT";
+                    if (bgMode) resultTag += "|bg=1";
                 }
                 else
                 {
                     resultTag = "WARN:UNVERIFIED_NO_GROWTH|typed=" + (sawTyped ? "1" : "0") +
                         "|sub=" + submitMode +
-                        "|fg=" + (Native.GetForegroundWindow() == hwnd ? "1" : "0");
+                        "|fg=" + (Native.GetForegroundWindow() == hwnd ? "1" : "0") +
+                        (bgMode ? "|bg=1" : "");
                 }
             }
 
